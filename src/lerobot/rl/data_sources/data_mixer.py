@@ -26,15 +26,11 @@ class DataMixer(abc.ABC):
     """Abstract interface for all data mixing strategies.
 
     Subclasses must implement ``sample(batch_size)`` and may override
-    ``get_iterator`` for specialised iteration (e.g. n-step returns).
-
-    Extra ``**kwargs`` on ``get_iterator`` are forwarded to the underlying
-    buffer so that algorithms can request n-step, chunked, or trajectory
-    sampling without the mixer needing dedicated methods for each.
+    ``get_iterator`` for specialised iteration.
     """
 
     @abc.abstractmethod
-    def sample(self, batch_size: int, **kwargs: Any) -> BatchType:
+    def sample(self, batch_size: int) -> BatchType:
         """Draw one batch of ``batch_size`` transitions."""
         ...
 
@@ -43,21 +39,15 @@ class DataMixer(abc.ABC):
         batch_size: int,
         async_prefetch: bool = True,
         queue_size: int = 2,
-        **kwargs: Any,
     ):
         """Infinite iterator that yields batches.
 
         The default implementation repeatedly calls ``self.sample()``.
-        Subclasses with underlying buffer iterators (async prefetch, n-step)
+        Subclasses with underlying buffer iterators (async prefetch)
         should override this for better throughput.
-
-        Extra *kwargs* are forwarded to the underlying buffer's iterator
-        method, enabling n-step (``n_steps=``, ``gamma=``), chunked
-        (``action_chunk_size=``), or other specialised sampling without
-        the mixer needing a method per variant.
         """
         while True:
-            yield self.sample(batch_size, **kwargs)
+            yield self.sample(batch_size)
 
 
 class OnlineOfflineMixer(DataMixer):
@@ -67,8 +57,7 @@ class OnlineOfflineMixer(DataMixer):
     ``ceil(batch_size * online_ratio)`` from the online buffer and the
     remainder from the offline buffer, then concatenating.
 
-    When only the online buffer is provided, all samples come from it
-    regardless of the ``online_ratio`` setting.
+    This mixer assumes both online and offline buffers are present.
     """
 
     def __init__(
@@ -83,10 +72,7 @@ class OnlineOfflineMixer(DataMixer):
         self.offline_buffer = offline_buffer
         self.online_ratio = online_ratio
 
-    def sample(self, batch_size: int, **kwargs: Any) -> BatchType:
-        if self.offline_buffer is None or self.online_ratio >= 1.0:
-            return dict(self.online_buffer.sample(batch_size))
-
+    def sample(self, batch_size: int) -> BatchType:
         n_online = max(1, int(batch_size * self.online_ratio))
         n_offline = batch_size - n_online
 
@@ -99,25 +85,7 @@ class OnlineOfflineMixer(DataMixer):
         batch_size: int,
         async_prefetch: bool = True,
         queue_size: int = 2,
-        **kwargs: Any,
     ):
-        """Yield batches, delegating to buffer iterators when possible.
-
-        If only one buffer is used (no mixing), we delegate to the buffer's
-        own ``get_iterator`` which supports async prefetch.  When mixing,
-        we fall back to synchronous ``sample()`` calls because the two
-        buffers must be sampled independently and concatenated.
-
-        Extra *kwargs* are forwarded to the buffer's ``get_iterator``
-        (e.g. ``n_steps``, ``gamma``, ``action_chunk_size``).
-        """
-        if self.offline_buffer is None or self.online_ratio >= 1.0:
-            yield from self.online_buffer.get_iterator(
-                batch_size=batch_size,
-                async_prefetch=async_prefetch,
-                queue_size=queue_size,
-                **kwargs,
-            )
-        else:
-            while True:
-                yield self.sample(batch_size)
+        """Yield batches from online/offline mixed sampling."""
+        while True:
+            yield self.sample(batch_size)
