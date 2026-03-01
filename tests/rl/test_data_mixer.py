@@ -83,3 +83,59 @@ def test_online_offline_mixer_iterator():
     batch2 = next(it)
     assert batch1["state"][OBS_STATE].shape[0] == 4
     assert batch2["state"][OBS_STATE].shape[0] == 4
+
+
+def test_replay_buffer_accepts_passthrough_sampling_kwargs():
+    """ReplayBuffer ignores unknown kwargs so future algos can pass hints safely."""
+    buf = _make_buffer(capacity=20)
+    _ = buf.sample(batch_size=4, n_steps=3, gamma=0.99, action_chunk_size=8)
+    it = buf.get_iterator(
+        batch_size=4,
+        async_prefetch=False,
+        n_steps=3,
+        gamma=0.99,
+        action_chunk_size=8,
+    )
+    _ = next(it)
+
+
+def test_mixer_forwards_kwargs_in_all_paths():
+    """OnlineOfflineMixer should forward kwargs in online-only and mixed modes."""
+
+    class _StubBuffer:
+        def __init__(self):
+            self.sample_calls = []
+            self.iterator_calls = []
+
+        def sample(self, batch_size, **kwargs):
+            self.sample_calls.append((batch_size, kwargs))
+            return {
+                "state": {OBS_STATE: torch.randn(batch_size, 4)},
+                "action": torch.randn(batch_size, 2),
+                "reward": torch.randn(batch_size),
+                "next_state": {OBS_STATE: torch.randn(batch_size, 4)},
+                "done": torch.zeros(batch_size),
+                "truncated": torch.zeros(batch_size),
+                "complementary_info": None,
+            }
+
+        def get_iterator(self, batch_size, async_prefetch=True, queue_size=2, **kwargs):
+            self.iterator_calls.append((batch_size, async_prefetch, queue_size, kwargs))
+            while True:
+                yield self.sample(batch_size, **kwargs)
+
+    online = _StubBuffer()
+    offline = _StubBuffer()
+
+    # Online-only path delegates to online buffer iterator with kwargs.
+    online_only = OnlineOfflineMixer(online_buffer=online, offline_buffer=None, online_ratio=1.0)
+    it = online_only.get_iterator(batch_size=4, async_prefetch=False, n_steps=5, gamma=0.95)
+    _ = next(it)
+    assert online.iterator_calls
+    assert online.iterator_calls[-1][3] == {"n_steps": 5, "gamma": 0.95}
+
+    # Mixed path should forward kwargs to both sample() calls.
+    mixed = OnlineOfflineMixer(online_buffer=online, offline_buffer=offline, online_ratio=0.5)
+    _ = mixed.sample(batch_size=6, n_steps=4, action_chunk_size=12)
+    assert online.sample_calls[-1][1] == {"n_steps": 4, "action_chunk_size": 12}
+    assert offline.sample_calls[-1][1] == {"n_steps": 4, "action_chunk_size": 12}
