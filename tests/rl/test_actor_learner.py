@@ -352,7 +352,7 @@ def test_learner_algorithm_wiring():
             }
 
     stats = algorithm.update(batch_iterator())
-    assert stats.loss_critic is not None
+    assert "critic" in stats.losses
 
     # get_weights -> state_to_bytes round-trip
     weights = algorithm.get_weights()
@@ -390,7 +390,7 @@ def test_learner_algorithm_wiring():
         async_prefetch=False,
     )
     trainer_stats = trainer.training_step()
-    assert trainer_stats.loss_critic is not None
+    assert "critic" in trainer_stats.losses
 
 
 def test_initial_and_periodic_weight_push_consistency():
