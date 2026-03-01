@@ -148,10 +148,7 @@ def test_sac_algorithm_config_from_policy_config():
 
 def test_training_stats_defaults():
     stats = TrainingStats()
-    assert stats.loss_actor is None
-    assert stats.loss_critic is None
-    assert stats.loss_temperature is None
-    assert stats.loss_discrete_critic is None
+    assert stats.losses == {}
     assert stats.grad_norms == {}
     assert stats.extra == {}
 
@@ -221,16 +218,16 @@ def test_update_returns_training_stats():
     algorithm, _ = _make_algorithm()
     stats = algorithm.update(_batch_iterator())
     assert isinstance(stats, TrainingStats)
-    assert stats.loss_critic is not None
-    assert isinstance(stats.loss_critic, float)
+    assert "critic" in stats.losses
+    assert isinstance(stats.losses["critic"], float)
 
 
 def test_update_populates_actor_and_temperature_losses():
     """With policy_update_freq=1 and step 0, actor/temperature should be updated."""
     algorithm, _ = _make_algorithm(policy_update_freq=1)
     stats = algorithm.update(_batch_iterator())
-    assert stats.loss_actor is not None
-    assert stats.loss_temperature is not None
+    assert "actor" in stats.losses
+    assert "temperature" in stats.losses
     assert "temperature" in stats.extra
 
 
@@ -242,11 +239,11 @@ def test_update_skips_actor_at_non_update_steps(policy_update_freq):
 
     # Step 0: should update actor
     stats_0 = algorithm.update(it)
-    assert stats_0.loss_actor is not None
+    assert "actor" in stats_0.losses
 
     # Step 1: should NOT update actor
     stats_1 = algorithm.update(it)
-    assert stats_1.loss_actor is None
+    assert "actor" not in stats_1.losses
 
 
 def test_update_increments_optimization_step():
@@ -262,7 +259,7 @@ def test_update_increments_optimization_step():
 def test_update_with_discrete_critic():
     algorithm, _ = _make_algorithm(num_discrete_actions=3, action_dim=6)
     stats = algorithm.update(_batch_iterator(action_dim=7))  # continuous + 1 discrete
-    assert stats.loss_discrete_critic is not None
+    assert "discrete_critic" in stats.losses
     assert "discrete_critic" in stats.grad_norms
 
 
@@ -276,7 +273,7 @@ def test_update_with_utd_ratio(utd_ratio):
     algorithm, _ = _make_algorithm(utd_ratio=utd_ratio)
     stats = algorithm.update(_batch_iterator())
     assert isinstance(stats, TrainingStats)
-    assert stats.loss_critic is not None
+    assert "critic" in stats.losses
     assert algorithm.optimization_step == 1
 
 
@@ -451,8 +448,6 @@ def test_training_stats_generic_losses():
     assert stats.losses["loss_bc"] == 0.5
     assert stats.losses["loss_q"] == 1.2
     assert stats.extra["temperature"] == 0.1
-    # backward-compat fields are still None
-    assert stats.loss_actor is None
 
 
 # ===========================================================================
