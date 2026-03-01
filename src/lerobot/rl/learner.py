@@ -64,8 +64,7 @@ from lerobot.configs import parser
 from lerobot.configs.train import TrainRLServerPipelineConfig
 from lerobot.datasets.factory import make_dataset
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.policies.factory import make_policy
-from lerobot.policies.sac.modeling_sac import SACPolicy
+from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.rl.algorithms import make_algorithm
 from lerobot.rl.buffer import ReplayBuffer
 from lerobot.rl.data_sources import OnlineOfflineMixer
@@ -96,7 +95,7 @@ from lerobot.utils.train_utils import (
     save_checkpoint,
     update_last_checkpoint,
 )
-from lerobot.utils.transition import move_state_dict_to_device, move_transition_to_device
+from lerobot.utils.transition import move_transition_to_device
 from lerobot.utils.utils import (
     format_big_number,
     get_safe_torch_device,
@@ -294,7 +293,8 @@ def add_actor_information_and_train(
     policy_parameters_push_frequency = cfg.policy.actor_learner_config.policy_parameters_push_frequency
     saving_checkpoint = cfg.save_checkpoint
     online_steps = cfg.policy.online_steps
-    async_prefetch = cfg.policy.async_prefetch
+    async_prefetch = cfg.async_prefetch
+    queue_size = cfg.queue_size
 
     # Initialize logging for multiprocessing
     if not use_threads(cfg):
@@ -306,7 +306,7 @@ def add_actor_information_and_train(
 
     logging.info("Initializing policy")
 
-    policy: SACPolicy = make_policy(
+    policy = make_policy(
         cfg=cfg.policy,
         env_cfg=cfg.env,
     )
@@ -315,8 +315,41 @@ def add_actor_information_and_train(
 
     policy.train()
 
-    # --- Build algorithm via registry (delegates all update logic) ---------
-    algorithm = make_algorithm(policy=policy, policy_cfg=cfg.policy)
+    algorithm = make_algorithm(
+        policy=policy,
+        policy_cfg=cfg.policy,
+        algorithm_name=cfg.algorithm,
+    )
+
+    # Build policy preprocessor for batch normalization during training
+    processor_kwargs = {}
+    postprocessor_kwargs = {}
+    if (cfg.policy.pretrained_path and not cfg.resume) or not cfg.policy.pretrained_path:
+        processor_kwargs["dataset_stats"] = cfg.policy.dataset_stats
+
+    if cfg.policy.pretrained_path is not None:
+        processor_kwargs["preprocessor_overrides"] = {
+            "device_processor": {"device": device.type},
+            "normalizer_processor": {
+                "stats": cfg.policy.dataset_stats,
+                "features": {**policy.config.input_features, **policy.config.output_features},
+                "norm_map": policy.config.normalization_mapping,
+            },
+        }
+        postprocessor_kwargs["postprocessor_overrides"] = {
+            "unnormalizer_processor": {
+                "stats": cfg.policy.dataset_stats,
+                "features": policy.config.output_features,
+                "norm_map": policy.config.normalization_mapping,
+            },
+        }
+
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy_cfg=cfg.policy,
+        pretrained_path=cfg.policy.pretrained_path,
+        **processor_kwargs,
+        **postprocessor_kwargs,
+    )
 
     # Push initial policy weights to actors (same path as periodic push)
     state_bytes = state_to_bytes(algorithm.get_weights())
@@ -340,15 +373,17 @@ def add_actor_information_and_train(
     data_mixer = OnlineOfflineMixer(
         online_buffer=replay_buffer,
         offline_buffer=offline_replay_buffer,
-        online_ratio=0.5,
+        online_ratio=cfg.online_ratio,
     )
-    # RLTrainer owns the iterator and creates optimizers via algorithm.make_optimizers()
+    # RLTrainer owns the iterator, preprocessor, and creates optimizers.
     trainer = RLTrainer(
         algorithm=algorithm,
         data_mixer=data_mixer,
         batch_size=total_batch_size,
+        preprocessor=preprocessor,
+        action_dim=cfg.policy.output_features["action"].shape[0],
         async_prefetch=async_prefetch,
-        queue_size=2,
+        queue_size=queue_size,
     )
 
     # If we are resuming, we need to load the training state
@@ -406,26 +441,7 @@ def add_actor_information_and_train(
             parameters_queue.put(state_bytes)
             last_time_policy_pushed = time.time()
 
-        # Build training_infos from stats for logging (preserving existing log keys)
-        training_infos: dict[str, float] = {}
-        if stats.loss_critic is not None:
-            training_infos["loss_critic"] = stats.loss_critic
-        if stats.grad_norms.get("critic") is not None:
-            training_infos["critic_grad_norm"] = stats.grad_norms["critic"]
-        if stats.loss_discrete_critic is not None:
-            training_infos["loss_discrete_critic"] = stats.loss_discrete_critic
-        if stats.grad_norms.get("discrete_critic") is not None:
-            training_infos["discrete_critic_grad_norm"] = stats.grad_norms["discrete_critic"]
-        if stats.loss_actor is not None:
-            training_infos["loss_actor"] = stats.loss_actor
-        if stats.grad_norms.get("actor") is not None:
-            training_infos["actor_grad_norm"] = stats.grad_norms["actor"]
-        if stats.loss_temperature is not None:
-            training_infos["loss_temperature"] = stats.loss_temperature
-        if stats.grad_norms.get("temperature") is not None:
-            training_infos["temperature_grad_norm"] = stats.grad_norms["temperature"]
-        if stats.extra.get("temperature") is not None:
-            training_infos["temperature"] = stats.extra["temperature"]
+        training_infos = stats.to_log_dict()
 
         # Log training metrics at specified intervals
         optimization_step = algorithm.optimization_step
@@ -472,6 +488,8 @@ def add_actor_information_and_train(
                 offline_replay_buffer=offline_replay_buffer,
                 dataset_repo_id=dataset_repo_id,
                 fps=fps,
+                preprocessor=preprocessor,
+                postprocessor=postprocessor,
             )
 
 
@@ -556,6 +574,8 @@ def save_training_checkpoint(
     offline_replay_buffer: ReplayBuffer | None = None,
     dataset_repo_id: str | None = None,
     fps: int = 30,
+    preprocessor=None,
+    postprocessor=None,
 ) -> None:
     """
     Save training checkpoint and associated data.
@@ -579,6 +599,8 @@ def save_training_checkpoint(
         offline_replay_buffer: Optional offline replay buffer to save
         dataset_repo_id: Repository ID for dataset
         fps: Frames per second for dataset
+        preprocessor: Optional preprocessor pipeline to save
+        postprocessor: Optional postprocessor pipeline to save
     """
     logging.info(f"Checkpoint policy after step {optimization_step}")
     _num_digits = max(6, len(str(online_steps)))
@@ -595,6 +617,8 @@ def save_training_checkpoint(
         policy=policy,
         optimizer=optimizers,
         scheduler=None,
+        preprocessor=preprocessor,
+        postprocessor=postprocessor,
     )
 
     # Save interaction step manually
@@ -884,23 +908,6 @@ def check_nan_in_transition(
             raise ValueError("NaN detected in actions")
 
     return nan_detected
-
-
-def push_actor_policy_to_queue(parameters_queue: Queue, policy: nn.Module):
-    logging.debug("[LEARNER] Pushing actor policy to the queue")
-
-    # Create a dictionary to hold all the state dicts
-    state_dicts = {"policy": move_state_dict_to_device(policy.actor.state_dict(), device="cpu")}
-
-    # Add discrete critic if it exists
-    if hasattr(policy, "discrete_critic") and policy.discrete_critic is not None:
-        state_dicts["discrete_critic"] = move_state_dict_to_device(
-            policy.discrete_critic.state_dict(), device="cpu"
-        )
-        logging.debug("[LEARNER] Including discrete critic in state dict push")
-
-    state_bytes = state_to_bytes(state_dicts)
-    parameters_queue.put(state_bytes)
 
 
 def process_interaction_message(
