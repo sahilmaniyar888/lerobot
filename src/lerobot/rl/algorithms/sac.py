@@ -82,8 +82,7 @@ class SACAlgorithm(RLAlgorithm):
 
     @torch.no_grad()
     def select_action(self, observation: dict[str, Tensor]) -> Tensor:
-        batch = {k: v.unsqueeze(0) if isinstance(v, Tensor) else v for k, v in observation.items()}
-        return self.policy.select_action(batch).squeeze(0)
+        return self.policy.select_action(observation).squeeze(0)
 
     def update(self, batch_iterator: Iterator[BatchType]) -> TrainingStats:
         """Run one full SAC update with UTD critic warm-up.
@@ -131,8 +130,9 @@ class SACAlgorithm(RLAlgorithm):
         ).item()
         self.optimizers["critic"].step()
 
+        critic_loss_val = loss_critic.item()
         stats = TrainingStats(
-            loss_critic=loss_critic.item(),
+            losses={"critic": critic_loss_val},
             grad_norms={"critic": critic_grad_norm},
         )
 
@@ -146,7 +146,8 @@ class SACAlgorithm(RLAlgorithm):
                 max_norm=self.config.clip_grad_norm,
             ).item()
             self.optimizers["discrete_critic"].step()
-            stats.loss_discrete_critic = loss_discrete.item()
+            dc_loss_val = loss_discrete.item()
+            stats.losses["discrete_critic"] = dc_loss_val
             stats.grad_norms["discrete_critic"] = dc_grad
 
         if self._optimization_step % self.config.policy_update_freq == 0:
@@ -171,8 +172,10 @@ class SACAlgorithm(RLAlgorithm):
                 ).item()
                 self.optimizers["temperature"].step()
 
-            stats.loss_actor = actor_loss.item()
-            stats.loss_temperature = temp_loss.item()
+            actor_loss_val = actor_loss.item()
+            temp_loss_val = temp_loss.item()
+            stats.losses["actor"] = actor_loss_val
+            stats.losses["temperature"] = temp_loss_val
             stats.grad_norms["actor"] = actor_grad
             stats.grad_norms["temperature"] = temp_grad
             stats.extra["temperature"] = self.policy.temperature
@@ -183,17 +186,18 @@ class SACAlgorithm(RLAlgorithm):
         return stats
 
     def _prepare_forward_batch(self, batch: BatchType) -> dict[str, Any]:
-        """Build the dict expected by ``SACPolicy.forward()`` from a raw batch."""
+        """Build the dict expected by ``SACPolicy.forward()`` from a batch."""
         observations = batch["state"]
         next_observations = batch["next_state"]
+
         observation_features, next_observation_features = self.get_observation_features(
             observations, next_observations
         )
         forward_batch: dict[str, Any] = {
             ACTION: batch[ACTION],
             "reward": batch["reward"],
-            "state": batch["state"],
-            "next_state": batch["next_state"],
+            "state": observations,
+            "next_state": next_observations,
             "done": batch["done"],
             "observation_feature": observation_features,
             "next_observation_feature": next_observation_features,
@@ -256,11 +260,3 @@ class SACAlgorithm(RLAlgorithm):
         observation_features = self.policy.actor.encoder.get_cached_image_features(observations)
         next_observation_features = self.policy.actor.encoder.get_cached_image_features(next_observations)
         return observation_features, next_observation_features
-
-    @property
-    def optimization_step(self) -> int:
-        return self._optimization_step
-
-    @optimization_step.setter
-    def optimization_step(self, value: int) -> None:
-        self._optimization_step = value

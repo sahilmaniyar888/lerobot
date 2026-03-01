@@ -37,36 +37,29 @@ BatchType = dict[str, Any]
 
 @dataclass
 class TrainingStats:
-    """Returned by ``algorithm.update()`` for logging and checkpointing.
+    """Returned by ``algorithm.update()`` for logging and checkpointing."""
 
-    The fixed fields (``loss_actor``, ``loss_critic``, …) exist for
-    backward-compatibility with SAC.  New algorithms should use the
-    generic ``losses`` dict for any number of named loss values and
-    ``extra`` for non-loss metrics.
-    """
-
-    # SAC backward-compat fields
-    loss_actor: float | None = None
-    loss_critic: float | None = None
-    loss_temperature: float | None = None
-    loss_discrete_critic: float | None = None
-
-    # Generic containers — preferred for new algorithms
+    # Generic containers for all algorithms
     losses: dict[str, float] = field(default_factory=dict)
     grad_norms: dict[str, float] = field(default_factory=dict)
     extra: dict[str, float] = field(default_factory=dict)
 
+    def to_log_dict(self) -> dict[str, float]:
+        """Flatten all stats into a single dict for logging."""
+
+        d: dict[str, float] = {}
+        for name, val in self.losses.items():
+            d[name] = val
+        for name, val in self.grad_norms.items():
+            d[f"{name}_grad_norm"] = val
+        for name, val in self.extra.items():
+            d[name] = val
+        return d
+
 
 @dataclass
 class RLAlgorithmConfig(draccus.ChoiceRegistry):
-    """Registry for algorithm configs.
-
-    Subclasses register via ``@RLAlgorithmConfig.register_subclass("name")``,
-    following the same pattern used for ``PreTrainedConfig``, ``CameraConfig``, etc.
-
-    Each registered config **must** implement :meth:`build_algorithm` so that
-    :func:`make_algorithm` works without hardcoded ``if/else`` chains.
-    """
+    """Registry for algorithm configs."""
 
     def build_algorithm(self, policy: torch.nn.Module) -> RLAlgorithm:
         """Construct the :class:`RLAlgorithm` for this config.
@@ -85,25 +78,10 @@ class RLAlgorithmConfig(draccus.ChoiceRegistry):
 
 
 class RLAlgorithm(abc.ABC):
-    """Base for all RL algorithms.
-
-    An algorithm **owns the policy** and implements ``select_action`` (used by the
-    actor) and ``update`` (used by the learner).  It never touches buffers, queues,
-    or transport — that is the orchestrator's job.
-
-    The ``update`` method receives a batch iterator directly
-    and pulls as many batches as it needs via ``next(batch_iterator)``.
-
-    **Extension points for new algorithms:**
-
-    - Override :meth:`update` — fully own the gradient loop (UTD, multi-loss, etc.).
-    - Override :meth:`configure_data_iterator` — request specialised sampling
-      (n-step, chunked actions, etc.) from the :class:`DataMixer`.
-    - Override :meth:`make_optimizers` — create algorithm-specific optimizer groups.
-    """
+    """Base for all RL algorithms."""
 
     @abc.abstractmethod
-    def select_action(self, observation: dict[str, Tensor], deterministic: bool = False) -> Tensor:
+    def select_action(self, observation: dict[str, Tensor]) -> Tensor:
         """Select action(s) for rollout.
 
         Single-step policies (e.g. SAC) return shape ``(action_dim,)``;
@@ -133,13 +111,7 @@ class RLAlgorithm(abc.ABC):
         """Create the data iterator this algorithm needs.
 
         The default implementation uses the standard ``data_mixer.get_iterator()``.
-        Algorithms that need specialised sampling (e.g. n-step returns, action
-        chunking) should override this to call the appropriate mixer/buffer
-        method with extra keyword arguments.
-
-        Called by the :class:`~lerobot.rl.trainer.RLTrainer` during lazy
-        initialisation and again after each stage transition that provides
-        a new data mixer.
+        Algorithms that need specialised sampling should override this method.
         """
         return data_mixer.get_iterator(
             batch_size=batch_size,
@@ -158,6 +130,19 @@ class RLAlgorithm(abc.ABC):
     def get_optimizers(self) -> dict[str, Optimizer]:
         """Return optimizers for checkpointing / external scheduling."""
         return {}
+
+    @property
+    def optimization_step(self) -> int:
+        """Current learner optimization step.
+
+        Part of the stable contract for checkpoint/resume. Algorithms can
+        either use this default storage or override for custom behavior.
+        """
+        return getattr(self, "_optimization_step", 0)
+
+    @optimization_step.setter
+    def optimization_step(self, value: int) -> None:
+        self._optimization_step = int(value)
 
     def get_weights(self) -> dict[str, Any]:
         """State-dict(s) to push to actors."""

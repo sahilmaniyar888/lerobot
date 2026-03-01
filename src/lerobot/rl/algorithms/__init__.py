@@ -27,13 +27,13 @@ from lerobot.rl.algorithms.sac import SACAlgorithm, SACAlgorithmConfig
 def make_algorithm(
     policy: torch.nn.Module,
     policy_cfg,
+    *,
+    algorithm_name: str,
 ) -> RLAlgorithm:
     """Construct an :class:`RLAlgorithm` from a policy and its config.
 
-    Uses ``policy_cfg.type`` (the ``PreTrainedConfig`` registry name, e.g.
-    ``"sac"``) to look up the matching algorithm in the
-    :class:`RLAlgorithmConfig` registry and build it via the config's
-    :meth:`~RLAlgorithmConfig.build_algorithm` method.
+    Algorithm selection is explicit via ``algorithm_name`` (from
+    ``cfg.algorithm``).
 
     This is fully registry-driven — adding a new algorithm only requires
     registering an ``RLAlgorithmConfig`` subclass; no changes here.
@@ -44,17 +44,15 @@ def make_algorithm(
 
     Args:
         policy: Instantiated policy (e.g. ``SACPolicy``).
-        policy_cfg: The policy's ``PreTrainedConfig`` (must expose a ``.type``
-            property and the hyper-parameters expected by the algorithm config's
-            ``from_policy_config`` class-method).
+        policy_cfg: The policy's ``PreTrainedConfig`` with the hyper-parameters
+            expected by the algorithm config's ``from_policy_config`` class-method.
+        algorithm_name: Algorithm registry key to instantiate.
     """
-    algo_name = getattr(policy_cfg, "type", "sac")
-
     known = RLAlgorithmConfig.get_known_choices()
-    if algo_name not in known:
-        raise ValueError(f"No RLAlgorithmConfig registered for '{algo_name}'. Known: {list(known)}")
+    if algorithm_name not in known:
+        raise ValueError(f"No RLAlgorithmConfig registered for '{algorithm_name}'. Known: {list(known)}")
 
-    config_cls = RLAlgorithmConfig.get_choice_class(algo_name)
+    config_cls = RLAlgorithmConfig.get_choice_class(algorithm_name)
     algo_config = config_cls.from_policy_config(policy_cfg)
     return algo_config.build_algorithm(policy)
 

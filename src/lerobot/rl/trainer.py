@@ -15,6 +15,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from typing import Any
+
+import torch
 
 from lerobot.rl.algorithms.base import (
     BatchType,
@@ -22,20 +25,59 @@ from lerobot.rl.algorithms.base import (
     TrainingStats,
 )
 from lerobot.rl.data_sources.data_mixer import DataMixer
+from lerobot.utils.constants import ACTION
+
+
+def preprocess_rl_batch(preprocessor: Any, batch: BatchType, *, action_dim: int | None = None) -> BatchType:
+    """Apply a policy preprocessor to an RL batch."""
+    observations = batch["state"]
+    next_observations = batch["next_state"]
+    actions = batch[ACTION]
+
+    extra_action = None
+    if action_dim is not None and actions.shape[-1] > action_dim:
+        extra_action = actions[..., action_dim:]
+        actions = actions[..., :action_dim]
+
+    obs_action = {**observations, ACTION: actions}
+    obs_action = preprocessor(obs_action)
+    batch["state"] = {k: v for k, v in obs_action.items() if k.startswith("observation.")}
+    batch[ACTION] = obs_action[ACTION]
+
+    if extra_action is not None:
+        batch[ACTION] = torch.cat([batch[ACTION], extra_action], dim=-1)
+
+    next_obs = {**next_observations}
+    next_obs = preprocessor(next_obs)
+    batch["next_state"] = {k: v for k, v in next_obs.items() if k.startswith("observation.")}
+
+    return batch
+
+
+class _PreprocessedIterator:
+    """Iterator wrapper that preprocesses each sampled RL batch."""
+
+    __slots__ = ("_raw", "_preprocessor", "_action_dim")
+
+    def __init__(
+        self, raw_iterator: Iterator[BatchType], preprocessor: Any, action_dim: int | None = None
+    ) -> None:
+        self._raw = raw_iterator
+        self._preprocessor = preprocessor
+        self._action_dim = action_dim
+
+    def __iter__(self) -> _PreprocessedIterator:
+        return self
+
+    def __next__(self) -> BatchType:
+        batch = next(self._raw)
+        return preprocess_rl_batch(self._preprocessor, batch, action_dim=self._action_dim)
 
 
 class RLTrainer:
     """Unified training step orchestrator.
 
-    Holds the algorithm and a ``DataMixer``. The batch iterator is created
-    lazily (on first ``training_step()``) via the algorithm's
-    ``configure_data_iterator()`` hook — this allows each algorithm to
-    request specialised sampling (e.g. n-step returns for ACFQL) without
-    the trainer needing to know about it.
-
-    The trainer passes the iterator directly to ``algorithm.update()``,
-    the algorithm pulls batches via ``next(iterator)``.
-
+    Holds the algorithm, a DataMixer, and an optional preprocessor.
     """
 
     def __init__(
@@ -44,12 +86,16 @@ class RLTrainer:
         data_mixer: DataMixer,
         batch_size: int,
         *,
+        preprocessor: Any | None = None,
+        action_dim: int | None = None,
         async_prefetch: bool = True,
         queue_size: int = 2,
     ):
         self.algorithm = algorithm
         self.data_mixer = data_mixer
         self.batch_size = batch_size
+        self._preprocessor = preprocessor
+        self._action_dim = action_dim
         self.async_prefetch = async_prefetch
         self.queue_size = queue_size
 
@@ -57,18 +103,30 @@ class RLTrainer:
 
         self.algorithm.make_optimizers()
 
-    def training_step(self) -> TrainingStats:
-        """Run one training step (algorithm-agnostic).
+    def _build_data_iterator(self) -> Iterator[BatchType]:
+        """Create a fresh algorithm-configured iterator (optionally preprocessed)."""
+        raw = self.algorithm.configure_data_iterator(
+            data_mixer=self.data_mixer,
+            batch_size=self.batch_size,
+            async_prefetch=self.async_prefetch,
+            queue_size=self.queue_size,
+        )
+        if self._preprocessor is not None:
+            return _PreprocessedIterator(raw, self._preprocessor, self._action_dim)
+        return raw
 
-        The iterator is passed directly to the algorithm. UTD and other
-        update details are handled inside ``algorithm.update()``.
-        """
+    def reset_data_iterator(self) -> None:
+        """Discard the current iterator so it will be rebuilt lazily next step."""
+        self._iterator = None
+
+    def set_data_mixer(self, data_mixer: DataMixer, *, reset: bool = True) -> None:
+        """Swap the active data mixer, optionally resetting the iterator."""
+        self.data_mixer = data_mixer
+        if reset:
+            self.reset_data_iterator()
+
+    def training_step(self) -> TrainingStats:
+        """Run one training step (algorithm-agnostic)."""
         if self._iterator is None:
-            self._iterator = self.algorithm.configure_data_iterator(
-                data_mixer=self.data_mixer,
-                batch_size=self.batch_size,
-                async_prefetch=self.async_prefetch,
-                queue_size=self.queue_size,
-            )
-        batch_iterator = self._iterator
-        return self.algorithm.update(batch_iterator)
+            self._iterator = self._build_data_iterator()
+        return self.algorithm.update(self._iterator)
